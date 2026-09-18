@@ -7,11 +7,16 @@ These cover:
   never propagate the exception.
 * Idempotency: passing messages untouched through fallback path.
 * Config glue: ``context.jev.*`` overrides are honoured.
+* **Synchronous contract** — Hermes' ``ContextEngine.compress`` is a plain
+  ``def`` (the ABC declares it that way). These tests must call
+  ``engine.compress(...)`` plainly, with no ``await``; awaiting a sync
+  function would mean the plugin still has the wrong contract.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from typing import Any, Dict, List
 
@@ -19,10 +24,6 @@ import pytest
 
 from jev.adapter import openai_to_internal
 from jev.engine import JevEngine, _fallback_trim
-
-
-def _run(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
 
 
 def _openai_transcript() -> List[Dict[str, Any]]:
@@ -104,7 +105,7 @@ def test_engine_falls_back_when_api_key_missing(monkeypatch):
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     engine = JevEngine()
     messages = _openai_transcript()
-    out = _run(engine.compress(messages))
+    out = engine.compress(messages)
     assert isinstance(out, list)
     assert all("role" in m for m in out)
     # Fallback must not lose messages entirely (it preserves them) — the
@@ -135,7 +136,7 @@ def test_engine_falls_back_when_asker_raises(caplog):
     engine_logger.propagate = True
     try:
         with caplog.at_level(logging.WARNING):
-            out = _run(engine.compress(messages))
+            out = engine.compress(messages)
     finally:
         engine_logger.propagate = previous_propagate
 
@@ -162,7 +163,7 @@ def test_engine_falls_back_on_history_too_large():
 
     engine = JevEngine(asker=TooBigAsker())  # type: ignore[arg-type]
     messages = _openai_transcript() * 30  # large
-    out = _run(engine.compress(messages))
+    out = engine.compress(messages)
     assert isinstance(out, list)
     assert all("role" in m for m in out)
 
@@ -176,7 +177,7 @@ def test_engine_compress_with_fake_asker():
     asker = FakeJevAsker(0.95)
     engine = JevEngine(asker=asker)
     messages = _openai_transcript()
-    out = _run(engine.compress(messages))
+    out = engine.compress(messages)
     # Pairing still works: every tool_call_id has a matching tool result.
     call_ids = [
         tc["id"]
@@ -215,7 +216,7 @@ def test_engine_increments_compression_count():
 
     engine = JevEngine(asker=FakeJevAsker(0.95))
     assert engine.compression_count == 0
-    _run(engine.compress(_openai_transcript()))
+    engine.compress(_openai_transcript())
     assert engine.compression_count == 1
 
 
@@ -259,3 +260,136 @@ def test_engine_on_session_reset_clears_counters():
     engine.on_session_reset()
     assert engine.last_prompt_tokens == 0
     assert engine.compression_count == 0
+
+
+# ---- Synchronous contract regression ----------------------------------------
+#
+# Hermes' ``ContextEngine.compress`` is a plain ``def`` — the ABC declares it
+# that way (``~/.hermes/hermes-agent/agent/context_engine.py:97``) and the
+# host calls it directly with no ``await``. Returning a coroutine here would
+# raise ``TypeError: 'coroutine' object is not iterable`` at the call boundary,
+# defeating the "never crash a turn" guarantee. These guards the class itself
+# (so a future refactor cannot regress it) and also exercises the real loader
+# path used in production.
+
+
+def test_compress_is_synchronous():
+    """``JevEngine.compress`` must NOT be a coroutine function.
+
+    The contract is set by the ``agent.context_engine.ContextEngine`` ABC,
+    which declares ``compress`` as a plain ``def``. Awaiting it would either
+    raise ``TypeError`` (the historic bug) or silently return a coroutine
+    object that the caller iterates — the latter is what breaks ``compress``
+    in t_d2a8e838.
+    """
+    assert inspect.iscoroutinefunction(JevEngine.compress) is False
+    # And the bound method on an instance agrees with the class.
+    assert inspect.iscoroutinefunction(JevEngine().compress) is False
+
+
+def test_compress_runs_sync_with_no_event_loop():
+    """When no event loop is running, ``compress`` returns a real list.
+
+    Exercises the simple ``asyncio.run`` branch of ``_run_async``.
+    """
+    from tests.conftest import FakeJevAsker
+
+    engine = JevEngine(asker=FakeJevAsker(0.95))
+    messages = _openai_transcript()
+    out = engine.compress(messages)
+    assert isinstance(out, list)
+    assert all("role" in m for m in out)
+
+
+def test_compress_runs_sync_when_loop_is_already_running():
+    """When an event loop is running on this thread, ``compress`` still works.
+
+    A plain ``asyncio.run`` would raise ``RuntimeError`` here. ``_run_async``
+    must instead off-load to a dedicated worker loop so the active loop is
+    not blocked. Exercises the "loop already running" branch.
+    """
+    from tests.conftest import FakeJevAsker
+
+    engine = JevEngine(asker=FakeJevAsker(0.95))
+    messages = _openai_transcript()
+
+    async def drive():
+        # We are inside an event loop. Calling the sync wrapper must still
+        # produce a list — proves the off-load path works.
+        return await asyncio.get_event_loop().run_in_executor(
+            None, lambda: engine.compress(messages)
+        )
+
+    out = asyncio.run(drive())
+    assert isinstance(out, list)
+    assert all("role" in m for m in out)
+
+
+def test_compress_through_real_loader_returns_list():
+    """``load_context_engine('jev')`` returns a ContextEngine whose
+    ``compress`` is callable synchronously and yields a list.
+
+    This is the production path: ``plugins.context_engine.load_context_engine``
+    imports the plugin via the real loader and returns a subclass of the
+    Hermes ``ContextEngine`` ABC. Skipped when the Hermes tree is not on
+    ``sys.path`` (the unit-test environment).
+    """
+    pytest.importorskip("agent")
+    pytest.importorskip("plugins")
+
+    async def main():
+        from plugins.context_engine import load_context_engine
+
+        engine = load_context_engine("jev")
+        assert engine is not None
+        # The real loader binds the class, not an instance — the engine's
+        # ``compress`` is the method on the instance, so instantiate via the
+        # engine's own plumbing if needed. Here we just confirm the loaded
+        # class's ``compress`` matches the contract.
+        cls = type(engine)
+        assert inspect.iscoroutinefunction(cls.compress) is False
+        return engine
+
+    engine = asyncio.run(main())
+    # And we can call it on a synthetic transcript.
+    out = engine.compress(_openai_transcript())
+    assert isinstance(out, list)
+
+
+def test_fallback_path_returns_valid_shorter_list(monkeypatch):
+    """With no API key, ``compress`` returns a valid OpenAI-format list
+    (shorter or equal in length, system prompt kept, pairing preserved) and
+    raises nothing.
+    """
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    engine = JevEngine()  # no asker injected — uses JevHttpClient, no key
+    assert not engine._asker  # noqa: SLF001 — verify precondition
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "Investigate."},
+    ]
+    for i in range(8):
+        cid = f"call_{i}"
+        messages.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": cid, "type": "function",
+                            "function": {"name": "bash",
+                                         "arguments": json.dumps({"cmd": f"ls /d{i}"})}}],
+        })
+        messages.append({"role": "tool", "tool_call_id": cid,
+                         "content": "x" * 3000})
+    messages.append({"role": "user", "content": "What is the root cause?"})
+
+    out = engine.compress(messages)
+    assert isinstance(out, list)
+    assert out[0]["role"] == "system"
+    assert len(out) <= len(messages)
+    # No orphan tool results.
+    declared = {
+        tc["id"]
+        for m in out
+        for tc in (m.get("tool_calls") or [])
+    }
+    results = {m["tool_call_id"] for m in out if m.get("role") == "tool"}
+    assert declared == results

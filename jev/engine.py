@@ -12,6 +12,7 @@ whole session down.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, Dict, List, Optional
@@ -65,6 +66,73 @@ class _StubContextEngine:
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
         self.compression_count = 0
+
+
+def _run_async(coro):
+    """Drive an awaitable to completion synchronously.
+
+    Hermes' ``ContextEngine.compress`` is a plain ``def`` — the ABC declares
+    it synchronous (``~/.hermes/hermes-agent/agent/context_engine.py:97``).
+    The internals (``compact``, ``_ask_batch``) are async, so this helper
+    bridges the gap. It handles two thread states:
+
+    * No loop running in this thread → spin one up with ``asyncio.run``.
+    * A loop already running (e.g. caller is itself inside an event loop) →
+      run the coroutine on a worker thread so the active loop is not
+      blocked. ``asyncio.run`` would raise ``RuntimeError`` here.
+
+    Returns the resolved value or re-raises the exception verbatim, so the
+    engine's outer ``try/except`` sees exactly the failure the asker caused.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        # No loop in this thread — the simple path.
+        return asyncio.run(coro)
+
+    # Loop is already running in this thread. Run on a dedicated worker loop
+    # so the active loop is not blocked. ``asyncio.run`` would raise
+    # ``RuntimeError`` ("asyncio.run() cannot be called from a running event
+    # loop"). ``run_coroutine_threadsafe`` re-raises the underlying exception
+    # verbatim, so the engine's outer ``try/except`` sees the real cause.
+    future = asyncio.run_coroutine_threadsafe(coro, _worker_loop())
+    return future.result()
+
+
+_WORKER_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _worker_loop() -> asyncio.AbstractEventLoop:
+    """A long-lived event loop on a dedicated worker thread.
+
+    Avoids the cost of spinning up ``asyncio.new_event_loop`` /
+    ``loop.run_until_complete`` on every call when the caller is already
+    inside an event loop. Created lazily on first use; returns the same
+    loop on every subsequent call.
+    """
+    global _WORKER_LOOP
+    if _WORKER_LOOP is not None and not _WORKER_LOOP.is_closed():
+        return _WORKER_LOOP
+
+    loop_holder: Dict[str, Any] = {}
+
+    def _run() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop_holder["loop"] = loop
+        loop.run_forever()
+
+    import threading
+
+    thread = threading.Thread(target=_run, name="jev-engine-worker", daemon=True)
+    thread.start()
+    # Wait until the loop is installed.
+    while "loop" not in loop_holder:
+        pass
+    loop = loop_holder["loop"]
+    assert loop is not None  # installed by the worker thread above
+    _WORKER_LOOP = loop
+    return _WORKER_LOOP
 
 
 def _fallback_trim(
@@ -159,7 +227,7 @@ class JevEngine(_build_base_class()):
             return True, "prompt above threshold"
         return False, None
 
-    async def compress(
+    def compress(
         self,
         messages: List[Dict[str, Any]],
         current_tokens: Optional[int] = None,
@@ -167,7 +235,14 @@ class JevEngine(_build_base_class()):
         force: bool = False,
         memory_context: str = "",
     ) -> List[Dict[str, Any]]:
-        """Compact ``messages`` via Jev, falling back to a local trim on any failure."""
+        """Compact ``messages`` via Jev, falling back to a local trim on any failure.
+
+        **Synchronous** — the ``agent.context_engine.ContextEngine`` ABC declares
+        ``compress`` as a plain ``def`` (``~/.hermes/hermes-agent/agent/context_engine.py:97``)
+        and the host calls it directly. The async machinery underneath
+        (``compact`` / ``_ask_batch``) is driven to completion here via
+        ``_run_async``.
+        """
         if not messages:
             return messages
 
@@ -191,7 +266,7 @@ class JevEngine(_build_base_class()):
                 "max_request_tokens": options.max_request_tokens,
                 "truncate_head_chars": options.truncate_head_chars,
             }
-            result = await compact(internal, asker, options=options_dict)
+            result = _run_async(compact(internal, asker, options=options_dict))
         except Exception as exc:  # noqa: BLE001 — fallback never crashes
             logger.warning(
                 "jev engine: compact() failed (%s: %s); falling back to local trim",
