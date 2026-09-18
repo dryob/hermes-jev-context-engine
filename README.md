@@ -59,7 +59,7 @@ cd ~/projects/hermes-jev-context-engine
 python3 -m pytest tests/ -q
 ```
 
-51 tests, no network, no paid API, no Hermes tree on PYTHONPATH. They cover:
+62 tests, no network, no paid API, no Hermes tree on PYTHONPATH. They cover:
 
 * the OpenAI <-> internal adapter (pairing, orphan handling, round-trip)
 * token estimation calibrated against upstream's `Math.ceil` semantics
@@ -73,6 +73,38 @@ python3 -m pytest tests/ -q
 * the `JevEngine` (token tracking, `should_compress`, fallback paths)
 * Hermes-side ABC conformance (skipped without `agent` on PYTHONPATH;
   the loader exercises the real path at engine-load time)
+
+## Independent verification
+
+The unit suite is hermetic and was twice green against a **wrong** contract:
+first when `compress()` was `async def` (Hermes calls it synchronously, so every
+compaction raised `TypeError: 'coroutine' object is not iterable`), then when
+the adapter rewrote the system prompt into a `user` turn and injected synthetic
+`user` messages between an assistant `tool_call` and its result.
+
+Neither defect is visible from inside the suite. `verification/` holds the
+scripts that caught them — they drive the engine through Hermes' **real plugin
+loader**, in Hermes' **real OpenAI message format**, calling `compress()` exactly
+as Hermes does:
+
+```bash
+cd ~/.hermes/hermes-agent
+./venv/bin/python ~/projects/hermes-jev-context-engine/verification/verify_jev_engine.py
+./venv/bin/python ~/projects/hermes-jev-context-engine/verification/check_sysprompt.py
+./venv/bin/python ~/projects/hermes-jev-context-engine/verification/check_invariants.py
+```
+
+| Script | Asserts |
+|---|---|
+| `verify_jev_engine.py` | no orphaned call/result either way, system prompt kept, fallback path raises nothing with no API key, live path reduces |
+| `check_sysprompt.py` | the role sequence in equals the role sequence out |
+| `check_invariants.py` | system message byte-identical, no consecutive same-role, each `tool_call` immediately followed by its result, caller's list not mutated, idempotent on a second pass, tiny transcripts survive |
+
+Last run (commit `39b9f0a`): all clean, `problems=NONE` on both paths,
+62.1% char reduction on the live path, 62/62 unit tests green.
+
+**Run these after any change to the adapter or the engine.** A green `pytest`
+alone has not been sufficient on this codebase.
 
 ## Known fragility
 
