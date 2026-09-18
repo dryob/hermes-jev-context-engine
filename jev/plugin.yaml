@@ -1,0 +1,6 @@
+name: jev
+description: >-
+  Lossless context compaction via the TypeSafe / Jev API (port of
+  tamaratran/fast-jev-compaction). Jev scores each tool call and its result;
+  anything not kept is deleted or head-truncated, never rewritten.
+version: 0.1.0

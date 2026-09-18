@@ -1,0 +1,14 @@
+# Bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Test artefacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editor
+.idea/
+.vscode/
+.DS_Store
