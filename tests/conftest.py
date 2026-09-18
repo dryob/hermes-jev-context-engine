@@ -30,7 +30,7 @@ from jev._types import (  # noqa: E402
     ToolResult,
     ToolUse,
 )
-from jev.adapter import internal_to_openai, openai_to_internal  # noqa: E402
+from jev.adapter import emit_compacted, internal_to_openai, openai_to_internal  # noqa: E402
 from jev.compact import (  # noqa: E402
     apply_decisions,
     batch_calls,
@@ -71,6 +71,7 @@ __all__ = [
     "build_jev_request",
     "collect_tool_calls",
     "decide_call",
+    "emit_compacted",
     "estimate_tokens",
     "fit_state",
     "goal_from_messages",

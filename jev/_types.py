@@ -157,6 +157,11 @@ class CompactResult:
     messages: List[Message]
     decisions: List[CallDecision]
     stats: CompactStats
+    # Original input index for each kept ``messages[i]``. The adapter uses
+    # this to splice system / unknown-role messages back in at the right
+    # position when re-emitting OpenAI-format output. Empty list when the
+    # caller did not provide an input mapping.
+    input_idx_map: List[int] = field(default_factory=list)
 
 
 # -- Jev questions / answers / asker ------------------------------------------

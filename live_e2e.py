@@ -17,7 +17,6 @@ Usage:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import sys
@@ -103,7 +102,7 @@ def main() -> int:
 
     # 1. Build the internal transcript.
     openai_msgs = _transcript()
-    internal = openai_to_internal(openai_msgs)
+    internal, _input_idx_map, _pass_through = openai_to_internal(openai_msgs)
     calls = collect_tool_calls(internal, 6)
     candidates = [c for c in calls if not c.pinned]
     print(f"messages:    {len(internal)}")
@@ -135,7 +134,11 @@ def main() -> int:
     print("--- engine.compress() round-trip ---")
     engine = JevEngine(asker=client)
     started = time.monotonic()
-    out = asyncio.get_event_loop().run_until_complete(engine.compress(openai_msgs))
+    # ``compress`` is a synchronous function (Hermes' ABC declares it that
+    # way); the async internals are bridged inside the engine. The script's
+    # historic ``asyncio.get_event_loop().run_until_complete`` call was
+    # always a no-op awaiting a non-coroutine — drop it and call directly.
+    out = engine.compress(openai_msgs)
     elapsed_ms = int((time.monotonic() - started) * 1000)
 
     print(f"input messages:  {len(openai_msgs)}")

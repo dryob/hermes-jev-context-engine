@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 # Imported lazily inside ``compress`` so the test suite can run without the
 # Hermes tree on PYTHONPATH — see tests/conftest.py.
 from ._types import JevAsker
-from .adapter import internal_to_openai, openai_to_internal
+from .adapter import emit_compacted, openai_to_internal
 from .compact import DEFAULT_KEEP_THRESHOLD, DEFAULT_MAX_REQUEST_TOKENS, DEFAULT_MAX_STATE_TOKENS, DEFAULT_PRESERVE_RECENT_MESSAGES, DEFAULT_TRUNCATE_HEAD_CHARS, compact, resolve_options
 from .request import JevHttpClient
 
@@ -257,7 +257,7 @@ class JevEngine(_build_base_class()):
             )
 
         try:
-            internal = openai_to_internal(messages)
+            internal, internal_from_input, pass_through = openai_to_internal(messages)
             options_dict = {
                 "goal": options.goal,
                 "keep_threshold": options.keep_threshold,
@@ -266,7 +266,14 @@ class JevEngine(_build_base_class()):
                 "max_request_tokens": options.max_request_tokens,
                 "truncate_head_chars": options.truncate_head_chars,
             }
-            result = _run_async(compact(internal, asker, options=options_dict))
+            result = _run_async(
+                compact(
+                    internal,
+                    asker,
+                    options=options_dict,
+                    input_idx_map=internal_from_input,
+                )
+            )
         except Exception as exc:  # noqa: BLE001 — fallback never crashes
             logger.warning(
                 "jev engine: compact() failed (%s: %s); falling back to local trim",
@@ -287,7 +294,12 @@ class JevEngine(_build_base_class()):
             result.stats.state_stage,
             result.stats.requests,
         )
-        return internal_to_openai(result.messages)
+        return emit_compacted(
+            result.messages,
+            result.input_idx_map,
+            pass_through,
+            total_input_size=len(messages),
+        )
 
     # ---- Config glue -------------------------------------------------------
 

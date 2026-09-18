@@ -104,7 +104,7 @@ def test_apply_decisions_drops_calls_and_truncates_results():
         decide_call(calls[1], CallAnswer(0.9, 0.1), opts),
         decide_call(calls[2], CallAnswer(0.9, 0.9), opts),
     ]
-    kept = apply_decisions(messages, decisions, calls, 300)
+    kept, _kept_idx = apply_decisions(messages, decisions, calls, 300)
 
     def label(m):
         if m.text:
@@ -138,7 +138,7 @@ def test_apply_decisions_drops_calls_and_truncates_results():
     short_messages = transcript()
     short_messages[4].tool_uses[0].text = "y" * 100
     short_messages[5].tool_results[0].text = "y" * 100
-    short_kept = apply_decisions(short_messages, decisions, calls, 300)
+    short_kept, _ = apply_decisions(short_messages, decisions, calls, 300)
     assert short_kept[2] is short_messages[4]
     assert short_kept[3] is short_messages[5]
 
@@ -150,13 +150,13 @@ def test_apply_decisions_truncate_head_chars_includes_zero():
     original = messages[2].tool_results[0].text
     total = len(original)
 
-    kept = apply_decisions(messages, decisions, calls, 50)
+    kept, _ = apply_decisions(messages, decisions, calls, 50)
     assert kept[2].tool_results[0].text == (
         f"{original[:50]}\n[fast-jev-compaction truncated {total - 50} chars of this tool result; re-run the tool if needed]"
     )
     assert kept[1].tool_uses[0].text == kept[2].tool_results[0].text
 
-    no_head = apply_decisions(messages, decisions, calls, 0)
+    no_head, _ = apply_decisions(messages, decisions, calls, 0)
     assert no_head[2].tool_results[0].text == (
         f"[fast-jev-compaction truncated {total} chars of this tool result; re-run the tool if needed]"
     )

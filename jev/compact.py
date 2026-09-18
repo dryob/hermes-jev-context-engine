@@ -221,12 +221,18 @@ def apply_decisions(
     decisions: Sequence[CallDecision],
     calls: Sequence[ToolCall],
     head_chars: int,
-) -> List[Message]:
+    input_idx_map: Optional[Sequence[int]] = None,
+) -> Tuple[List[Message], List[int]]:
     """Rebuild the conversation from the decisions.
 
     A dropped call disappears together with its result; a dropped result keeps
     a bounded head and a note. Messages that lose all their content are
     removed; untouched messages are returned as the same objects they came in.
+
+    Returns ``(kept, kept_input_idx_map)``. ``kept_input_idx_map[i]`` is the
+    original input index that ``kept[i]`` came from, useful for splicing
+    system / pass-through messages back into the OpenAI-format output. The
+    map is empty when ``input_idx_map`` is not supplied.
     """
     by_id = {call.id: call for call in calls}
     actions: Dict[str, CallAction] = {}
@@ -236,12 +242,27 @@ def apply_decisions(
             actions[call.tool_use_id] = decision.action
 
     kept: List[Message] = []
+    kept_idx_map: List[int] = []
+    # Pre-build a lookup so we can resolve ``message`` -> input idx in O(1).
+    # ``input_idx_map`` is parallel to ``messages`` when supplied; otherwise
+    # we leave ``kept_idx_map`` empty and the caller knows to splice without
+    # a map.
+    if input_idx_map is not None:
+        msg_to_idx = {id(m): idx for m, idx in zip(messages, input_idx_map)}
+    else:
+        msg_to_idx = {}
+
+    def _idx(msg: Message) -> int:
+        return msg_to_idx.get(id(msg), -1)
+
     for message in messages:
         touched = any(tool.tool_use_id in actions for tool in message.tool_uses) or any(
             result.tool_use_id in actions for result in (message.tool_results or [])
         )
         if not touched:
             kept.append(message)
+            if input_idx_map is not None:
+                kept_idx_map.append(_idx(message))
             continue
 
         tool_uses: List[ToolUse] = []
@@ -296,6 +317,8 @@ def apply_decisions(
         ) and len(tool_results) == len(message.tool_results or [])
         if unchanged_uses and unchanged_results:
             kept.append(message)
+            if input_idx_map is not None:
+                kept_idx_map.append(_idx(message))
             continue
 
         if not message.text.strip() and not tool_uses and not tool_results:
@@ -308,8 +331,10 @@ def apply_decisions(
             tool_results=tool_results,
         )
         kept.append(rebuilt)
+        if input_idx_map is not None:
+            kept_idx_map.append(_idx(message))
 
-    return kept
+    return kept, kept_idx_map
 
 
 def message_chars(message: Message) -> int:
@@ -339,11 +364,19 @@ async def compact(
     messages: Sequence[Message],
     asker: JevAsker,
     options: Optional[Mapping[str, Any]] = None,
+    input_idx_map: Optional[Sequence[int]] = None,
 ) -> CompactResult:
     """Compact a transcript by asking Jev about every non-pinned tool call.
 
     Throws when Jev fails or the history cannot be fitted — the caller decides
     whether to fall back (the engine always does).
+
+    ``input_idx_map`` (optional) is parallel to ``messages``: it ``[i]`` is the
+    original input index that ``messages[i]`` came from. When provided, the
+    returned ``CompactResult.input_idx_map`` carries the same mapping for the
+    kept messages, so the engine can splice system / pass-through rows back
+    in at their original positions when re-emitting OpenAI format. Pass
+    ``None`` for the simple "no splice" path (legacy callers, tests).
     """
     started = time.monotonic()
     resolved = resolve_options(options)
@@ -373,7 +406,10 @@ async def compact(
         decide_call(call, answers.get(call.id) or CallAnswer(keep_call=1.0, keep_result=1.0), resolved)
         for call in calls
     ]
-    kept = apply_decisions(messages, decisions, calls, resolved.truncate_head_chars)
+    kept, kept_idx_map = apply_decisions(
+        messages, decisions, calls, resolved.truncate_head_chars,
+        input_idx_map=input_idx_map,
+    )
     return CompactResult(
         messages=kept,
         decisions=decisions,
@@ -392,6 +428,7 @@ async def compact(
             requests=len(batches),
             ms=int((time.monotonic() - started) * 1000),
         ),
+        input_idx_map=list(kept_idx_map),
     )
 
 
