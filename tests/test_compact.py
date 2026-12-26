@@ -166,7 +166,7 @@ def test_apply_decisions_truncate_head_chars_includes_zero():
 
 
 def _run(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 def test_compact_resends_state_and_merges_answers():
