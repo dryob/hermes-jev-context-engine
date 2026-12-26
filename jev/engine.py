@@ -162,7 +162,11 @@ def _fallback_trim(
     for msg in middle:
         msg = dict(msg)
         content = msg.get("content")
-        if isinstance(content, str) and len(content) > truncate_head_chars + 200:
+        if (
+            msg.get("role") == "tool"
+            and isinstance(content, str)
+            and len(content) > truncate_head_chars + 200
+        ):
             msg["content"] = (
                 f"{content[:truncate_head_chars]}\n"
                 f"[jev engine fallback truncated {len(content) - truncate_head_chars} chars; "
@@ -254,7 +258,10 @@ class JevEngine(_build_base_class()):
                 "jev engine: TYPESAFE_API_KEY missing; falling back to local trim"
             )
             return _fallback_trim(
-                messages, self.protect_first_n, self.protect_last_n, options.truncate_head_chars
+                messages,
+                self.protect_first_n,
+                options.preserve_recent_messages,
+                options.truncate_head_chars,
             )
 
         try:
@@ -282,7 +289,10 @@ class JevEngine(_build_base_class()):
                 exc,
             )
             return _fallback_trim(
-                messages, self.protect_first_n, self.protect_last_n, options.truncate_head_chars
+                messages,
+                self.protect_first_n,
+                options.preserve_recent_messages,
+                options.truncate_head_chars,
             )
 
         self.compression_count += 1
