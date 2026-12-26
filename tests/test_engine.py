@@ -19,6 +19,7 @@ import asyncio
 import inspect
 import json
 from typing import Any, Dict, List
+from unittest.mock import Mock
 
 import pytest
 
@@ -236,8 +237,53 @@ def test_fallback_trim_preserves_protected_messages():
     # Head and tail preserved verbatim.
     assert out[0]["content"] == "x" * 1000
     assert out[-1]["content"] == "tail"
-    # Middle got the truncation marker.
-    assert "jev engine fallback truncated" in out[3]["content"]
+    # Ordinary user text stays verbatim even in the middle.
+    assert out[3]["content"] == "x" * 1000
+
+
+def test_fallback_trim_truncates_only_long_tool_results():
+    messages = _openai_transcript()
+    original = messages[5]["content"]
+    out = _fallback_trim(messages, protect_first_n=3, protect_last_n=2, truncate_head_chars=300)
+
+    assert out[2] == messages[2]  # Protected tool result.
+    assert out[5]["tool_call_id"] == "tool-2"
+    assert out[5]["content"] == (
+        f"{original[:300]}\n"
+        f"[jev engine fallback truncated {len(original) - 300} chars; re-run the tool if needed]"
+    )
+    assert messages[5]["content"] == original
+    assert out[7] == messages[7]  # Short tool result.
+
+
+@pytest.mark.parametrize("failure", ["missing_key", "asker_error"])
+@pytest.mark.parametrize("preserve_recent", [0, 1])
+def test_engine_fallback_preserves_configured_recent_messages(monkeypatch, failure, preserve_recent):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    asker = None
+    if failure == "asker_error":
+        asker = Mock()
+        asker.ask.side_effect = RuntimeError("simulated Jev outage")
+
+    # End on a tool result so preserving zero differs from preserving one.
+    messages = _openai_transcript()[:-2]
+    messages[3:4] = [
+        {"role": "system", "content": "s" * 1000},
+        {"role": "user", "content": "u" * 1000},
+        {"role": "assistant", "content": "a" * 1000},
+    ]
+    messages[-1]["content"] = "z" * 1000
+    engine = JevEngine(asker=asker, config={"preserve_recent_messages": preserve_recent})
+    out = engine.compress(messages)
+
+    if asker is not None:
+        asker.ask.assert_called_once()
+    assert out[:7] == messages[:7]
+    assert "jev engine fallback truncated" in out[7]["content"]
+    if preserve_recent:
+        assert out[-1] == messages[-1]
+    else:
+        assert "jev engine fallback truncated" in out[-1]["content"]
 
 
 def test_fallback_trim_short_messages_untouched():
