@@ -310,6 +310,7 @@ class JevEngine(_build_base_class()):
             result.input_idx_map,
             pass_through,
             total_input_size=len(messages),
+            original_messages=messages,
         )
 
     # ---- Config glue -------------------------------------------------------
