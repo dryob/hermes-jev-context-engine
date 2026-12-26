@@ -154,8 +154,9 @@ def _fallback_trim(
     if not messages:
         return messages
     head = messages[:protect_first_n]
-    tail = messages[-protect_last_n:] if protect_last_n > 0 else []
-    middle = messages[protect_first_n:][: max(0, len(messages) - protect_first_n - protect_last_n)]
+    tail_start = max(len(head), len(messages) - protect_last_n)
+    middle = messages[len(head):tail_start]
+    tail = messages[tail_start:]
 
     trimmed: List[Dict[str, Any]] = list(head)
     for msg in middle:
