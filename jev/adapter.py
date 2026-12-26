@@ -49,6 +49,9 @@ PassThrough = Tuple[int, Dict[str, Any]]
 
 def _content_to_text(content: Any) -> str:
     """OpenAI ``content`` may be a string or a list of typed parts."""
+    if content is None:
+        # A call-only assistant has no text left if its last call is dropped.
+        return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -229,7 +232,43 @@ def _tool_use_payload(tool_use: ToolUse) -> Dict[str, Any]:
     }
 
 
-def _tool_result_payload(call_id: str, text: str, is_error: bool) -> Dict[str, Any]:
+def _message_payload(msg: Message, original: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if original is None or original.get("role") != msg.role:
+        entry = {"role": msg.role, "content": _text_to_openai_content(msg.text)}
+        if msg.tool_uses:
+            entry["tool_calls"] = [_tool_use_payload(u) for u in msg.tool_uses]
+        return entry
+
+    # Compaction only removes calls from a turn. Filter the original calls
+    # by ID to retain their argument formatting and provider fields.
+    entry = dict(original)
+    calls = entry.get("tool_calls")
+    if msg.role == "assistant" and calls and len(msg.tool_uses) < len(calls):
+        if msg.tool_uses:
+            kept_ids = {use.tool_use_id for use in msg.tool_uses}
+            entry["tool_calls"] = [
+                call for call in calls if isinstance(call, dict) and call.get("id") in kept_ids
+            ]
+        else:
+            del entry["tool_calls"]
+    return entry
+
+
+def _tool_result_payload(
+    call_id: str, text: str, is_error: bool, original: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    if (
+        original is not None
+        and original.get("role") == "tool"
+        and original.get("tool_call_id") == call_id
+    ):
+        # Even a drop_result decision can leave a short result unchanged.
+        # Compare the same text projection used on input before replacing it.
+        entry = dict(original)
+        if text != _content_to_text(original.get("content", "")):
+            entry["content"] = text
+        return entry
+
     msg: Dict[str, Any] = {
         "role": "tool",
         "tool_call_id": call_id,
@@ -260,6 +299,7 @@ def _is_tool_carrier(msg: Message) -> bool:
 def _emit_compacted_message(
     msg: Message,
     seen_call_ids: set,
+    original: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Emit one internal Message as OpenAI-format row(s), sharing
     ``seen_call_ids`` across calls so that an assistant message declaring a
@@ -269,15 +309,8 @@ def _emit_compacted_message(
     out: List[Dict[str, Any]] = []
     if msg.role in ("user", "assistant"):
         if not _is_tool_carrier(msg):
-            entry: Dict[str, Any] = {
-                "role": msg.role,
-                "content": _text_to_openai_content(msg.text),
-            }
-            if msg.tool_uses:
-                entry["tool_calls"] = [_tool_use_payload(u) for u in msg.tool_uses]
-                for u in msg.tool_uses:
-                    seen_call_ids.add(u.tool_use_id)
-            out.append(entry)
+            out.append(_message_payload(msg, original))
+            seen_call_ids.update(u.tool_use_id for u in msg.tool_uses)
         for r in msg.tool_results:
             if r.tool_use_id not in seen_call_ids:
                 logger.warning(
@@ -285,7 +318,7 @@ def _emit_compacted_message(
                     r.tool_use_id,
                 )
                 continue
-            out.append(_tool_result_payload(r.tool_use_id, r.text, r.is_error))
+            out.append(_tool_result_payload(r.tool_use_id, r.text, r.is_error, original))
         return out
     # Defensive: an internal Message with an unknown role. Pass through
     # verbatim — never re-role as ``user`` (that was the historical bug).
@@ -318,6 +351,8 @@ def emit_compacted(
     input_idx_map: Sequence[int],
     pass_through: Sequence[PassThrough],
     total_input_size: int,
+    *,
+    original_messages: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Re-emit OpenAI-format messages from a compacted internal transcript.
 
@@ -341,6 +376,9 @@ def emit_compacted(
         Length of the original ``messages`` list. Used to detect the "no
         survivors at the tail" case so pass-through messages there are
         still emitted.
+    original_messages
+        Original OpenAI rows used to preserve non-text parts and metadata.
+        Removed calls and their results are not re-emitted.
 
     Returns a list whose role sequence is a subsequence of the original
     input's role sequence (pass-through rows match exactly; user /
@@ -353,7 +391,8 @@ def emit_compacted(
     seen_call_ids: set = set()
     kept_outputs: List[Tuple[int, List[Dict[str, Any]]]] = []
     for msg, input_idx in zip(kept, input_idx_map):
-        rows = _emit_compacted_message(msg, seen_call_ids)
+        original = original_messages[input_idx] if original_messages is not None else None
+        rows = _emit_compacted_message(msg, seen_call_ids, original)
         kept_outputs.append((int(input_idx), rows))
 
     # Sort pass-through by input_idx for stable interleaving.
@@ -370,6 +409,21 @@ def emit_compacted(
         while pi < len(pt_sorted) and pt_sorted[pi][0] == input_idx:
             out.append(dict(pt_sorted[pi][1]))
             pi += 1
+        # A tool call can be removed from a turn whose remaining content has
+        # no text projection (e.g. an image). Keep those parts, not the call.
+        if original_messages is not None and (
+            ki >= len(kept_outputs) or kept_outputs[ki][0] != input_idx
+        ):
+            raw = original_messages[input_idx]
+            if isinstance(raw, dict) and raw.get("role") == "assistant" and raw.get("tool_calls"):
+                parts = raw.get("content")
+                if isinstance(parts, list) and any(
+                    isinstance(part, dict) and part.get("type") not in ("text", "output_text")
+                    for part in parts
+                ):
+                    entry = dict(raw)
+                    del entry["tool_calls"]
+                    out.append(entry)
         # Then emit kept internal rows at this position.
         while ki < len(kept_outputs) and kept_outputs[ki][0] == input_idx:
             out.extend(kept_outputs[ki][1])
